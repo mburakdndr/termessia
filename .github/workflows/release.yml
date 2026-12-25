@@ -1,0 +1,264 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact_name: macos
+            archive_kind: macos
+          - os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            artifact_name: windows-x64
+            archive_kind: windows
+          - os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            artifact_name: linux-x64
+            archive_kind: linux
+
+    steps:
+      - name: Checkout repository (SHA-256 safe)
+        shell: bash
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Determine release version tag
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libgl1-mesa-dev libvulkan-dev \
+            libdbus-1-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package macOS (arm64 + x64)
+        if: matrix.archive_kind == 'macos'
+        shell: bash
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          VER="${{ steps.version.outputs.ver }}"
+          mkdir -p dist
+
+          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x64"; do
+            TARGET="${pair%%:*}"
+            ARCH_NAME="${pair##*:}"
+
+            cargo build --release --bin termessia --target "${TARGET}"
+            BIN="target/${TARGET}/release/termessia"
+
+            rm -rf dist/dmg-stage dist/tar-stage
+            mkdir -p dist/dmg-stage/Termessia.app/Contents/MacOS
+            mkdir -p dist/dmg-stage/Termessia.app/Contents/Resources
+
+            cp "${BIN}" dist/dmg-stage/Termessia.app/Contents/MacOS/termessia
+            chmod +x dist/dmg-stage/Termessia.app/Contents/MacOS/termessia
+            cp assets/icons/AppIcon.icns dist/dmg-stage/Termessia.app/Contents/Resources/AppIcon.icns
+            printf 'APPL????' > dist/dmg-stage/Termessia.app/Contents/PkgInfo
+
+            cat > dist/dmg-stage/Termessia.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Termessia</string>
+            <key>CFBundleDisplayName</key>
+            <string>Termessia</string>
+            <key>CFBundleIdentifier</key>
+            <string>org.termessia.desktop</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>termessia</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleSignature</key>
+            <string>????</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.developer-tools</string>
+            <key>NSHumanReadableCopyright</key>
+            <string>Copyright (c) 2026 M. Burak Dündar (hello@burakdundar.com.tr)</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+          </dict>
+          </plist>
+          EOF
+
+            xattr -cr dist/dmg-stage/Termessia.app
+            codesign --force --deep --sign - "dist/dmg-stage/Termessia.app"
+            codesign --verify --deep --strict --verbose=2 "dist/dmg-stage/Termessia.app"
+
+            cat > "dist/dmg-stage/First Launch (macOS).txt" <<'TXT'
+          Termessia — macOS First Launch / İlk Kurulum Notu
+          =================================================
+
+          1. Drag Termessia.app into Applications.
+             (Termessia.app uygulamasını Applications klasörüne sürükleyin.)
+
+          2. Because Termessia is a free, self-contained open-source build without a paid
+             Apple Developer notarization certificate, macOS adds a browser quarantine flag
+             and may display "Termessia is damaged and can't be opened" /
+             "Termessia hasar görmüş olduğu için açılamıyor".
+
+          3. Run this command once in Terminal to remove the quarantine flag:
+             (Karantina işaretini kaldırmak için Terminal'de şu komutu bir kez çalıştırın:)
+
+             xattr -cr /Applications/Termessia.app
+
+          4. Launch Termessia from Applications normally.
+          TXT
+
+            ln -s /Applications dist/dmg-stage/Applications
+            hdiutil create -volname "Termessia ${TAG}" \
+              -srcfolder dist/dmg-stage \
+              -ov -format UDZO \
+              "dist/termessia-${TAG}-${ARCH_NAME}.dmg"
+
+            mkdir -p "dist/tar-stage/termessia-${TAG}-${ARCH_NAME}"
+            cp "${BIN}" README.md LICENSE.md CHANGELOG.md "dist/tar-stage/termessia-${TAG}-${ARCH_NAME}/"
+            tar -C dist/tar-stage -czf "dist/termessia-${TAG}-${ARCH_NAME}.tar.gz" "termessia-${TAG}-${ARCH_NAME}"
+            rm -rf dist/dmg-stage dist/tar-stage
+          done
+
+      - name: Build release binary (Windows / Linux)
+        if: matrix.archive_kind != 'macos'
+        run: cargo build --release --bin termessia --target ${{ matrix.targets }}
+
+      - name: Package Windows .zip archive
+        if: matrix.archive_kind == 'windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $stage = "dist/termessia-$tag-${{ matrix.artifact_name }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.targets }}/release/termessia.exe" "$stage/"
+          Copy-Item "README.md","LICENSE.md","CHANGELOG.md" "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "dist/termessia-$tag-${{ matrix.artifact_name }}.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Package Linux .tar.gz archive
+        if: matrix.archive_kind == 'linux'
+        shell: bash
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          STAGE="dist/termessia-${TAG}-${{ matrix.artifact_name }}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.targets }}/release/termessia" README.md LICENSE.md CHANGELOG.md "${STAGE}/"
+          cp assets/icons/termessia-256.png "${STAGE}/termessia.png"
+          chmod +x "${STAGE}/termessia"
+          tar -C dist -czf "dist/termessia-${TAG}-${{ matrix.artifact_name }}.tar.gz" "termessia-${TAG}-${{ matrix.artifact_name }}"
+          rm -rf "${STAGE}"
+
+      - name: Upload built artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_name }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine release tag
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "Termessia ${{ steps.version.outputs.tag }}"
+          generate_release_notes: true
+          body: |
+            ## Termessia ${{ steps.version.outputs.tag }}
+
+            Self-contained, 100% native Rust SSH & SFTP client with an end-to-end encrypted vault (`vault.termessia`) and zero developer dependencies.
+
+            ### Downloads
+            - **macOS (Apple Silicon / M1–M4):** `termessia-${{ steps.version.outputs.tag }}-macos-arm64.dmg`
+            - **macOS (Intel x64):** `termessia-${{ steps.version.outputs.tag }}-macos-x64.dmg`
+            - **Windows (x64):** `termessia-${{ steps.version.outputs.tag }}-windows-x64.zip`
+            - **Linux (x64):** `termessia-${{ steps.version.outputs.tag }}-linux-x64.tar.gz`
+            - **Checksums:** `SHA256SUMS.txt`
+
+            > [!IMPORTANT]
+            > **macOS Gatekeeper Important Note / Önemli Not:**
+            > Because Termessia is a free, self-contained open-source build without a paid Apple Developer notarization certificate, macOS attaches a browser `com.apple.quarantine` flag and may display *"Termessia is damaged and can't be opened"* (*"Termessia hasar görmüş olduğu için açılamıyor"*).
+            > After dragging **Termessia.app** into **Applications**, run this command once in Terminal:
+            > ```bash
+            > xattr -cr /Applications/Termessia.app
+            > ```
+
+            Full changelog: [CHANGELOG.md](https://github.com/mburakdndr/termessia/blob/main/CHANGELOG.md) · Project page: https://burakdundar.com.tr/labs/termessia · Author: M. Burak Dündar (hello@burakdundar.com.tr)
+          files: artifacts/*

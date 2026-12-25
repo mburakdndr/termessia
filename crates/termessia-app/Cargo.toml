@@ -1,0 +1,24 @@
+[package]
+name = "termessia-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Native Rust GUI application for Termessia"
+
+[[bin]]
+name = "termessia"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+termessia-core.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
